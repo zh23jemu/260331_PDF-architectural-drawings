@@ -26,6 +26,21 @@ FILL_OPACITY = 0.35
 ITW_FILL_OPACITY = 0.58
 MIN_CLASSIFIED_SPAN = 35.0
 PUBLIC_PROPAGATION_GAP = 55.0
+CORRIDOR_COLUMN_TRACK_TOL = 8.0
+CORRIDOR_COLUMN_GAP_MAX = 70.0
+HORIZONTAL_CORRIDOR_MIN_SPAN = 80.0
+CORRIDOR_COLUMN_MIN_SEGMENTS = 2
+CORRIDOR_COLUMN_MIN_TOTAL_SPAN = 110.0
+CORRIDOR_GROUP_OVERLAP_MIN = 24.0
+MAX_FILLED_RATIO = 4.0
+ADJACENCY_DIST = 20.0
+SEGMENT_TOLERANCE = 2
+TEXT_EXCLUDE_PADDING = 50.0
+WALL_OFFSET_PT = 4.0
+MIN_CORRIDOR_MM = 1000.0
+MAX_CORRIDOR_MM = 8000.0
+MM_TO_PT = 72.0 / 25.4
+SCALE_PATTERN = re.compile(r"1\s*[:：]\s*(50|100|150|200|250|500)", re.IGNORECASE)
 
 UNIT_PATTERN = re.compile(r"L\.\d{2}\.\d{2}$", re.IGNORECASE)
 PUBLIC_KEYWORDS = (
@@ -39,6 +54,28 @@ PUBLIC_KEYWORDS = (
     "CORE",
 )
 BALCONY_KEYWORDS = ("BALCONY", "BALCONIES", "BAL", "BALC", "TERRACE")
+EXCLUDE_KEYWORDS = {
+    "BAL",
+    "BALC",
+    "BALCONY",
+    "BALCONIES",
+    "BALC.",
+    "TERRACE",
+    "STAIR",
+    "STAIRS",
+    "STAIRCASE",
+    "LIFT",
+    "VOID",
+    "COMMS",
+    "COMM",
+    "PLANTER",
+    "BIN",
+    "BUGGY",
+    "DRYING",
+    "STORAGE",
+    "BREAKOUT",
+    "RISER",
+}
 
 ITW_COLOR = (1.0, 0.74, 0.24)
 CORRIDOR_COLOR = (0.863, 0.039, 0.706)
@@ -69,6 +106,7 @@ class WallStrip:
     side_a_label: str | None = None
     side_b_label: str | None = None
     render_line: tuple[float, float, float, float] | None = None
+    render_side: str | None = None
 
     @property
     def thickness(self) -> float:
@@ -111,6 +149,7 @@ class WallStrip:
             "side_a_label": self.side_a_label,
             "side_b_label": self.side_b_label,
             "render_line": [round(v, 3) for v in self.render_line] if self.render_line else None,
+            "render_side": self.render_side,
         }
 
 
@@ -285,6 +324,370 @@ def get_text_tokens(page: pymupdf.Page) -> tuple[list[dict], list[dict], list[di
     return units, publics, balconies
 
 
+def extract_fill_segments(drawing: dict) -> tuple[list[list[float]], list[list[float]]]:
+    h_segs: list[list[float]] = []
+    v_segs: list[list[float]] = []
+    for item in drawing.get("items", []):
+        if item[0] == "l":
+            x1 = round(item[1].x, SEGMENT_TOLERANCE)
+            y1 = round(item[1].y, SEGMENT_TOLERANCE)
+            x2 = round(item[2].x, SEGMENT_TOLERANCE)
+            y2 = round(item[2].y, SEGMENT_TOLERANCE)
+            if abs(y1 - y2) < 1 and abs(x1 - x2) > 5:
+                h_segs.append([min(x1, x2), (y1 + y2) / 2, max(x1, x2), (y1 + y2) / 2])
+            elif abs(x1 - x2) < 1 and abs(y1 - y2) > 5:
+                v_segs.append([(x1 + x2) / 2, min(y1, y2), (x1 + x2) / 2, max(y1, y2)])
+        elif item[0] == "re":
+            rect = item[1]
+            rx0 = round(rect.x0, SEGMENT_TOLERANCE)
+            ry0 = round(rect.y0, SEGMENT_TOLERANCE)
+            rx1 = round(rect.x1, SEGMENT_TOLERANCE)
+            ry1 = round(rect.y1, SEGMENT_TOLERANCE)
+            if rx1 - rx0 > 5:
+                h_segs.append([rx0, ry0, rx1, ry0])
+                h_segs.append([rx0, ry1, rx1, ry1])
+            if ry1 - ry0 > 5:
+                v_segs.append([rx0, ry0, rx0, ry1])
+                v_segs.append([rx1, ry0, rx1, ry1])
+    return h_segs, v_segs
+
+
+def detect_scale_denominator(page: pymupdf.Page) -> int:
+    for word in page.get_text("words"):
+        match = SCALE_PATTERN.search(word[4])
+        if match:
+            return int(match.group(1))
+    return 100
+
+
+def corridor_buffer_distances(page: pymupdf.Page) -> tuple[float, float]:
+    scale = detect_scale_denominator(page)
+    return (
+        MIN_CORRIDOR_MM * (1.0 / scale) * MM_TO_PT,
+        MAX_CORRIDOR_MM * (1.0 / scale) * MM_TO_PT,
+    )
+
+
+def build_unit_regions(page: pymupdf.Page) -> list[dict]:
+    drawings = page.get_drawings()
+    words = page.get_text("words")
+    filled: list[dict] = []
+    excluded_areas: list[dict] = []
+
+    for drawing in drawings:
+        fill = drawing.get("fill")
+        if not fill or fill in [(1, 1, 1), (0, 0, 0)]:
+            continue
+        rect = drawing["rect"]
+        if rect.width < 30 or rect.height < 30:
+            continue
+        if rect.width / max(rect.height, 1) >= MAX_FILLED_RATIO or rect.height / max(rect.width, 1) >= MAX_FILLED_RATIO:
+            continue
+        area_words = page.get_text("words", clip=rect)
+        has_exclude = any(w[4].upper() in EXCLUDE_KEYWORDS for w in area_words)
+        has_room = any(UNIT_PATTERN.fullmatch(w[4]) for w in area_words)
+        if has_exclude and not has_room:
+            excluded_areas.append({"x0": rect.x0, "y0": rect.y0, "x1": rect.x1, "y1": rect.y1})
+        elif rect.width >= 50 and rect.height >= 50:
+            filled.append(drawing)
+
+    sous: list[dict] = []
+    room_words = [word for word in words if UNIT_PATTERN.fullmatch(word[4])]
+    for room_word in room_words:
+        rx = (room_word[0] + room_word[2]) / 2.0
+        ry = (room_word[1] + room_word[3]) / 2.0
+        for drawing in filled:
+            rect = drawing["rect"]
+            if not (rect.x0 <= rx <= rect.x1 and rect.y0 <= ry <= rect.y1):
+                continue
+            already = any(abs(sou["x0"] - rect.x0) < 5 and abs(sou["y0"] - rect.y0) < 5 for sou in sous)
+            if already:
+                break
+            is_excluded = any(abs(area["x0"] - rect.x0) < 5 and abs(area["y0"] - rect.y0) < 5 for area in excluded_areas)
+            if is_excluded:
+                break
+            h_segs, v_segs = extract_fill_segments(drawing)
+            sous.append(
+                {
+                    "name": room_word[4],
+                    "x0": rect.x0,
+                    "y0": rect.y0,
+                    "x1": rect.x1,
+                    "y1": rect.y1,
+                    "h_segs": h_segs,
+                    "v_segs": v_segs,
+                }
+            )
+            break
+
+    for word in words:
+        token = word[4].upper()
+        if token not in EXCLUDE_KEYWORDS:
+            continue
+        wcx = (word[0] + word[2]) / 2.0
+        wcy = (word[1] + word[3]) / 2.0
+        in_sou = any(sou["x0"] <= wcx <= sou["x1"] and sou["y0"] <= wcy <= sou["y1"] for sou in sous)
+        if in_sou:
+            continue
+        already_excluded = any(area["x0"] <= wcx <= area["x1"] and area["y0"] <= wcy <= area["y1"] for area in excluded_areas)
+        if already_excluded:
+            continue
+        excluded_areas.append(
+            {
+                "x0": word[0] - TEXT_EXCLUDE_PADDING,
+                "y0": word[1] - TEXT_EXCLUDE_PADDING,
+                "x1": word[2] + TEXT_EXCLUDE_PADDING,
+                "y1": word[3] + TEXT_EXCLUDE_PADDING,
+            }
+        )
+
+    return sous
+
+
+def merge_outline_segments(segs: list[list[float]], axis: str) -> list[list[float]]:
+    grouped: dict[int, list[list[float]]] = defaultdict(list)
+    if axis == "y":
+        for seg in segs:
+            grouped[round(seg[1])].append(seg)
+        return [[min(seg[0] for seg in group), group[0][1], max(seg[2] for seg in group), group[0][1]] for group in grouped.values()]
+    for seg in segs:
+        grouped[round(seg[0])].append(seg)
+    return [[group[0][0], min(seg[1] for seg in group), group[0][0], max(seg[3] for seg in group)] for group in grouped.values()]
+
+
+def build_adjacent_pairs(sous: list[dict]) -> list[tuple[dict, dict]]:
+    pairs: list[tuple[dict, dict]] = []
+    polys = [box(sou["x0"], sou["y0"], sou["x1"], sou["y1"]) for sou in sous]
+    for idx, sou_a in enumerate(sous):
+        for jdx in range(idx + 1, len(sous)):
+            if polys[idx].distance(polys[jdx]) < ADJACENCY_DIST:
+                pairs.append((sou_a, sous[jdx]))
+    return pairs
+
+
+def pair_wall_line(sou_a: dict, sou_b: dict) -> list[float] | None:
+    cx_a = (sou_a["x0"] + sou_a["x1"]) / 2.0
+    cy_a = (sou_a["y0"] + sou_a["y1"]) / 2.0
+    cx_b = (sou_b["x0"] + sou_b["x1"]) / 2.0
+    cy_b = (sou_b["y0"] + sou_b["y1"]) / 2.0
+    if abs(cy_a - cy_b) > abs(cx_a - cx_b):
+        h_a = merge_outline_segments(sou_a.get("h_segs", []), "y")
+        h_b = merge_outline_segments(sou_b.get("h_segs", []), "y")
+        if not h_a or not h_b:
+            return None
+        if cy_a < cy_b:
+            edge_a = max(h_a, key=lambda seg: seg[1])
+            edge_b = min(h_b, key=lambda seg: seg[1])
+        else:
+            edge_a = min(h_a, key=lambda seg: seg[1])
+            edge_b = max(h_b, key=lambda seg: seg[1])
+        mid_y = (edge_a[1] + edge_b[1]) / 2.0
+        x0 = max(edge_a[0], edge_b[0])
+        x1 = min(edge_a[2], edge_b[2])
+        return None if x1 <= x0 else [x0, mid_y, x1, mid_y]
+
+    v_a = merge_outline_segments(sou_a.get("v_segs", []), "x")
+    v_b = merge_outline_segments(sou_b.get("v_segs", []), "x")
+    if not v_a or not v_b:
+        return None
+    if cx_a < cx_b:
+        edge_a = max(v_a, key=lambda seg: seg[0])
+        edge_b = min(v_b, key=lambda seg: seg[0])
+    else:
+        edge_a = min(v_a, key=lambda seg: seg[0])
+        edge_b = max(v_b, key=lambda seg: seg[0])
+    mid_x = (edge_a[0] + edge_b[0]) / 2.0
+    y0 = max(edge_a[1], edge_b[1])
+    y1 = min(edge_a[3], edge_b[3])
+    return None if y1 <= y0 else [mid_x, y0, mid_x, y1]
+
+
+def strip_from_line(
+    line: list[float],
+    kind: str,
+    source: str,
+    confidence: float,
+    render_side: str | None = None,
+    labels: tuple[str | None, str | None] = (None, None),
+) -> WallStrip:
+    x0, y0, x1, y1 = line
+    if abs(x0 - x1) < abs(y0 - y1):
+        strip = WallStrip("vertical", x0 - 2.5, min(y0, y1), x0 + 2.5, max(y0, y1), source, confidence, kind=kind)
+    else:
+        strip = WallStrip("horizontal", min(x0, x1), y0 - 2.5, max(x0, x1), y0 + 2.5, source, confidence, kind=kind)
+    strip.side_a_label, strip.side_b_label = labels
+    if kind == "corridor":
+        strip.render_line = tuple(line)
+        strip.render_side = render_side
+    return strip
+
+
+def build_corridor_from_units(page: pymupdf.Page, sous: list[dict], candidates: list[WallStrip]) -> list[WallStrip]:
+    if not sous:
+        return []
+    min_buf, max_buf = corridor_buffer_distances(page)
+    sou_polys = [box(sou["x0"], sou["y0"], sou["x1"], sou["y1"]) for sou in sous]
+    selected: list[tuple[dict, str, list[float]]] = []
+    seen = set()
+
+    for idx, sou in enumerate(sous):
+        x0, y0, x1, y1 = sou["x0"], sou["y0"], sou["x1"], sou["y1"]
+        sides = {
+            "top": {
+                "probe_min": box(x0, y0 - min_buf, x1, y0),
+                "probe_max": box(x0, y0 - max_buf, x1, y0),
+                "line": [x0, y0 - WALL_OFFSET_PT, x1, y0 - WALL_OFFSET_PT],
+            },
+            "bottom": {
+                "probe_min": box(x0, y1, x1, y1 + min_buf),
+                "probe_max": box(x0, y1, x1, y1 + max_buf),
+                "line": [x0, y1 + WALL_OFFSET_PT, x1, y1 + WALL_OFFSET_PT],
+            },
+            "left": {
+                "probe_min": box(x0 - min_buf, y0, x0, y1),
+                "probe_max": box(x0 - max_buf, y0, x0, y1),
+                "line": [x0 - WALL_OFFSET_PT, y0, x0 - WALL_OFFSET_PT, y1],
+            },
+            "right": {
+                "probe_min": box(x1, y0, x1 + min_buf, y1),
+                "probe_max": box(x1, y0, x1 + max_buf, y1),
+                "line": [x1 + WALL_OFFSET_PT, y0, x1 + WALL_OFFSET_PT, y1],
+            },
+        }
+
+        for side_name, side in sides.items():
+            too_close = any(jdx != idx and side["probe_min"].intersects(sou_polys[jdx]) for jdx in range(len(sous)))
+            if too_close:
+                continue
+            has_neighbor = any(jdx != idx and side["probe_max"].intersects(sou_polys[jdx]) for jdx in range(len(sous)))
+            if not has_neighbor:
+                continue
+            key = (sou["name"], side_name)
+            if key not in seen:
+                seen.add(key)
+                selected.append((sou, side_name, side["line"]))
+
+    anchors_by_x: dict[int, list[tuple[dict, str, list[float]]]] = defaultdict(list)
+    for sou, side_name, line in selected:
+        if side_name in {"left", "right"}:
+            anchors_by_x[round(line[0] * 2)].append((sou, side_name, line))
+
+    for sou in sous:
+        for side_name in ("left", "right"):
+            key = (sou["name"], side_name)
+            if key in seen:
+                continue
+            nominal_x = sou["x0"] - WALL_OFFSET_PT if side_name == "left" else sou["x1"] + WALL_OFFSET_PT
+            group = [(anchor_sou, anchor_side, line) for anchor_sou, anchor_side, line in anchors_by_x.get(round(nominal_x * 2), []) if anchor_side == side_name]
+            if not group:
+                continue
+            nearest_gap = min(max(line[1] - sou["y1"], sou["y0"] - line[3], 0.0) for _, _, line in group)
+            if nearest_gap > 8:
+                continue
+            if side_name == "left":
+                probe_min = box(sou["x0"] - min_buf, sou["y0"], sou["x0"], sou["y1"])
+            else:
+                probe_min = box(sou["x1"], sou["y0"], sou["x1"] + min_buf, sou["y1"])
+            sou_index = sous.index(sou)
+            too_close = any(jdx != sou_index and probe_min.intersects(sou_polys[jdx]) for jdx in range(len(sous)))
+            if too_close:
+                continue
+            line_x = round(group[0][2][0])
+            line_y0 = sou["y0"]
+            line_y1 = sou["y1"]
+            lower_neighbors = [line for _, _, line in group if line[3] <= sou["y0"] and sou["y0"] - line[3] <= 8]
+            upper_neighbors = [line for _, _, line in group if line[1] >= sou["y1"] and line[1] - sou["y1"] <= 8]
+            if lower_neighbors:
+                line_y0 = max(line[3] for line in lower_neighbors)
+            if upper_neighbors:
+                line_y1 = min(line[1] for line in upper_neighbors)
+            vertical_matches = [
+                candidate for candidate in candidates
+                if candidate.orientation == "vertical"
+                and abs((candidate.x1 + 1.5) - line_x) <= 1.0
+                and line_overlap(candidate.y0, candidate.y1, sou["y0"], sou["y1"]) >= 24
+            ]
+            if vertical_matches:
+                line_y1 = max(line_y1, max(candidate.y1 for candidate in vertical_matches))
+            line = [line_x, line_y0, line_x, line_y1]
+            seen.add(key)
+            selected.append((sou, side_name, line))
+
+    corridor: list[WallStrip] = []
+    for sou, side_name, line in selected:
+        labels = (sou["name"], None) if side_name in {"right", "bottom"} else (None, sou["name"])
+        corridor.append(strip_from_line(line, "corridor", "unit_side", 0.92, render_side=side_name, labels=labels))
+    return corridor
+
+
+def line_overlap(a0: float, a1: float, b0: float, b1: float) -> float:
+    return min(a1, b1) - max(a0, b0)
+
+
+def match_itw_candidate(line: list[float], candidates: list[WallStrip]) -> WallStrip | None:
+    x0, y0, x1, y1 = line
+    orientation = "vertical" if abs(x0 - x1) < abs(y0 - y1) else "horizontal"
+    best = None
+    best_score = None
+    for candidate in candidates:
+        if candidate.orientation != orientation:
+            continue
+        if orientation == "horizontal":
+            center_delta = abs(((candidate.y0 + candidate.y1) / 2.0) - y0)
+            overlap = line_overlap(candidate.x0, candidate.x1, min(x0, x1), max(x0, x1))
+            if center_delta > 10 or overlap < 24:
+                continue
+            score = center_delta + abs(candidate.x0 - min(x0, x1)) * 0.03 + abs(candidate.x1 - max(x0, x1)) * 0.03
+        else:
+            center_delta = abs(((candidate.x0 + candidate.x1) / 2.0) - x0)
+            overlap = line_overlap(candidate.y0, candidate.y1, min(y0, y1), max(y0, y1))
+            if center_delta > 10 or overlap < 24:
+                continue
+            score = center_delta + abs(candidate.y0 - min(y0, y1)) * 0.03 + abs(candidate.y1 - max(y0, y1)) * 0.03
+        if best_score is None or score < best_score:
+            best = candidate
+            best_score = score
+    return best
+
+
+def build_itw_from_units(sous: list[dict], candidates: list[WallStrip]) -> list[WallStrip]:
+    itw: list[WallStrip] = []
+    used = set()
+    for sou_a, sou_b in build_adjacent_pairs(sous):
+        line = pair_wall_line(sou_a, sou_b)
+        if not line:
+            continue
+        match = match_itw_candidate(line, candidates)
+        if match is None:
+            strip = strip_from_line(line, "itw", "unit_pair", 0.88, labels=(sou_a["name"], sou_b["name"]))
+            strip.render_line = tuple(line)
+        else:
+            key = round_key(*match.bbox())
+            if key in used:
+                continue
+            used.add(key)
+            strip = WallStrip(match.orientation, match.x0, match.y0, match.x1, match.y1, "unit_pair", 0.95, kind="itw")
+            if strip.orientation == "horizontal":
+                line_x0 = min(line[0], line[2])
+                line_x1 = max(line[0], line[2])
+                if strip.x0 < line_x0 - 12:
+                    strip.x0 = line_x0
+                if strip.x1 > line_x1 + 12:
+                    strip.x1 = line_x1
+            else:
+                line_y0 = min(line[1], line[3])
+                line_y1 = max(line[1], line[3])
+                if strip.y0 < line_y0 - 12:
+                    strip.y0 = line_y0
+                if strip.y1 > line_y1 + 12:
+                    strip.y1 = line_y1
+            strip.side_a_label = sou_a["name"]
+            strip.side_b_label = sou_b["name"]
+            strip.render_line = tuple(line)
+        itw.append(strip)
+    return itw
+
+
 def side_semantics(
     probe: tuple[float, float],
     wall: WallStrip,
@@ -374,14 +777,36 @@ def classify_strip(
     side_b_supported = side_b["public"] is not None or (side_b_internal and internal_band_ok)
     side_a_supported = side_a["public"] is not None or (side_a_internal and internal_band_ok)
 
-    if side_a["unit"] and side_b_supported and not side_b["unit"] and not side_b["exterior_like"]:
+    direct_public_hint = side_a["public"] is not None or side_b["public"] is not None or near_public_spine(wall, public_labels)
+
+    if (
+        side_a["unit"]
+        and side_b_supported
+        and not side_b["unit"]
+        and not side_b["exterior_like"]
+        and (
+            wall.orientation == "vertical"
+            or (wall.span >= HORIZONTAL_CORRIDOR_MIN_SPAN and direct_public_hint)
+        )
+    ):
         wall.kind = "corridor"
         wall.confidence = max(wall.confidence, 0.72)
+        wall.render_side = side_name_from_probe(wall, 1)
         return wall
 
-    if side_b["unit"] and side_a_supported and not side_a["unit"] and not side_a["exterior_like"]:
+    if (
+        side_b["unit"]
+        and side_a_supported
+        and not side_a["unit"]
+        and not side_a["exterior_like"]
+        and (
+            wall.orientation == "vertical"
+            or (wall.span >= HORIZONTAL_CORRIDOR_MIN_SPAN and direct_public_hint)
+        )
+    ):
         wall.kind = "corridor"
         wall.confidence = max(wall.confidence, 0.72)
+        wall.render_side = side_name_from_probe(wall, 0)
         return wall
 
     wall.kind = "unclassified"
@@ -389,16 +814,20 @@ def classify_strip(
 
 
 def detect_walls(page: pymupdf.Page) -> list[WallStrip]:
-    segments = merge_collinear(extract_segments(page))
-    strips = paired_strips(segments)
-    strips = merge_parallel_strips(strips)
-    strips = filter_to_major_components(strips)
-    unit_labels, public_labels, balcony_labels = get_text_tokens(page)
-    classified = [classify_strip(strip, unit_labels, public_labels, strips) for strip in strips]
-    classified = propagate_public_corridor(classified, public_labels)
-    classified = trim_itw_against_balconies(classified, balcony_labels)
-    classified = [strip for strip in classified if strip.kind in {"itw", "corridor"}]
-    return dedupe_strips(classified)
+    _, public_labels, balcony_labels = get_text_tokens(page)
+    sous = build_unit_regions(page)
+    candidates = detect_candidate_strips(page)
+
+    corridor = build_corridor_from_units(page, sous, candidates)
+    corridor = assign_corridor_render_lines(corridor, public_labels)
+    corridor = connect_corridor_vertical_runs(corridor)
+
+    itw = build_itw_from_units(sous, candidates)
+    strips = corridor + itw
+    strips = trim_itw_against_balconies(strips, balcony_labels)
+    strips = extend_right_balcony_itw_to_boundary(strips, page, balcony_labels)
+    strips = [strip for strip in strips if strip.kind in {"itw", "corridor"}]
+    return dedupe_strips(strips)
 
 
 def overlap_ratio(a: WallStrip, b: WallStrip) -> float:
@@ -426,9 +855,9 @@ def dedupe_strips(strips: list[WallStrip]) -> list[WallStrip]:
             if strip.kind != existing.kind or strip.orientation != existing.orientation:
                 continue
             same_track = (
-                abs(strip.x0 - existing.x0) <= 4 and abs(strip.x1 - existing.x1) <= 4
+                abs(((strip.x0 + strip.x1) / 2.0) - ((existing.x0 + existing.x1) / 2.0)) <= 4.5
                 if strip.orientation == "vertical"
-                else abs(strip.y0 - existing.y0) <= 4 and abs(strip.y1 - existing.y1) <= 4
+                else abs(((strip.y0 + strip.y1) / 2.0) - ((existing.y0 + existing.y1) / 2.0)) <= 4.5
             )
             if same_track and overlap_ratio(strip, existing) >= 0.7:
                 redundant = True
@@ -453,23 +882,114 @@ def near_public_spine(strip: WallStrip, public_labels: list[dict]) -> bool:
     return False
 
 
-def propagate_public_corridor(strips: list[WallStrip], public_labels: list[dict]) -> list[WallStrip]:
-    changed = True
-    while changed:
-        changed = False
-        corridor_seeds = [
-            strip for strip in strips
-            if strip.kind == "corridor" and near_public_spine(strip, public_labels)
-        ]
-        for strip in strips:
-            if strip.kind != "itw" or strip.orientation != "vertical":
+def vertical_track_key(strip: WallStrip) -> int:
+    return round(((strip.x0 + strip.x1) / 2.0) * 2)
+
+
+def y_overlap(a: WallStrip, b: WallStrip) -> float:
+    return min(a.y1, b.y1) - max(a.y0, b.y0)
+
+
+def inherit_column_render_side(
+    group_key: int,
+    group: list[WallStrip],
+    promoted_groups: dict[int, list[WallStrip]],
+) -> str:
+    anchored_sides = [strip.render_side for strip in group if strip.kind == "corridor" and strip.render_side]
+    if anchored_sides:
+        return max(set(anchored_sides), key=anchored_sides.count)
+
+    cx = sum(strip.center[0] for strip in group) / len(group)
+    nearest_side = None
+    nearest_dist = None
+    for other_key, other_group in promoted_groups.items():
+        if other_key == group_key:
+            continue
+        overlap = max((y_overlap(strip, other) for strip in group for other in other_group), default=0.0)
+        if overlap < CORRIDOR_GROUP_OVERLAP_MIN:
+            continue
+        other_cx = sum(strip.center[0] for strip in other_group) / len(other_group)
+        dist = abs(other_cx - cx)
+        if nearest_dist is None or dist < nearest_dist:
+            nearest_dist = dist
+            nearest_side = "left" if other_cx < cx else "right"
+    return nearest_side or "right"
+
+
+def promote_corridor_columns(strips: list[WallStrip], unit_labels: list[dict]) -> list[WallStrip]:
+    verticals = [strip for strip in strips if strip.orientation == "vertical"]
+    if not verticals:
+        return strips
+
+    unit_x = [label["center"][0] for label in unit_labels]
+    inner_x_min = min(unit_x) + 40 if unit_x else float("-inf")
+    inner_x_max = max(unit_x) - 40 if unit_x else float("inf")
+
+    groups: dict[int, list[WallStrip]] = defaultdict(list)
+    for strip in verticals:
+        groups[vertical_track_key(strip)].append(strip)
+
+    promotable: dict[int, list[WallStrip]] = {}
+    for key, group in groups.items():
+        if len(group) < CORRIDOR_COLUMN_MIN_SEGMENTS:
+            continue
+        total_span = sum(strip.span for strip in group)
+        center_x = sum(strip.center[0] for strip in group) / len(group)
+        has_anchor = any(strip.kind == "corridor" for strip in group)
+        if not (inner_x_min <= center_x <= inner_x_max):
+            continue
+        if not has_anchor and total_span < CORRIDOR_COLUMN_MIN_TOTAL_SPAN:
+            continue
+        if not has_anchor and not any(strip.kind == "itw" for strip in group):
+            continue
+        promotable[key] = group
+
+    for key, group in promotable.items():
+        render_side = inherit_column_render_side(key, group, promotable)
+        for strip in group:
+            if strip.kind == "unclassified":
                 continue
-            if not near_public_spine(strip, public_labels):
-                continue
-            if any(strips_touch(strip, seed) for seed in corridor_seeds):
-                strip.kind = "corridor"
-                strip.confidence = max(strip.confidence, 0.78)
-                changed = True
+            was_itw = strip.kind == "itw"
+            strip.kind = "corridor"
+            if was_itw:
+                strip.confidence = max(strip.confidence, 0.8)
+            strip.render_side = strip.render_side or render_side
+    return strips
+
+
+def side_name_from_probe(strip: WallStrip, probe_index: int) -> str:
+    if strip.orientation == "vertical":
+        return "left" if probe_index == 0 else "right"
+    return "top" if probe_index == 0 else "bottom"
+
+
+def nearest_public_side(strip: WallStrip, public_labels: list[dict]) -> str:
+    if not public_labels:
+        return "right" if strip.orientation == "vertical" else "top"
+    cx, cy = strip.center
+    nearest = min(public_labels, key=lambda label: math.hypot(label["center"][0] - cx, label["center"][1] - cy))
+    lx, ly = nearest["center"]
+    if strip.orientation == "vertical":
+        return "left" if lx < cx else "right"
+    return "top" if ly < cy else "bottom"
+
+
+def render_line_for_side(strip: WallStrip, side: str) -> tuple[float, float, float, float]:
+    inset = 2.0
+    if strip.orientation == "vertical":
+        x = strip.x0 - 1.8 if side == "left" else strip.x1 + 1.8
+        return (x, strip.y0 + inset, x, strip.y1)
+    y = strip.y0 - 1.8 if side == "top" else strip.y1 + 1.8
+    return (strip.x0, y, strip.x1, y)
+
+
+def assign_corridor_render_lines(strips: list[WallStrip], public_labels: list[dict]) -> list[WallStrip]:
+    for strip in strips:
+        if strip.kind != "corridor" or strip.render_line:
+            continue
+        side = strip.render_side or nearest_public_side(strip, public_labels)
+        strip.render_side = side
+        strip.render_line = render_line_for_side(strip, side)
     return strips
 
 
@@ -489,6 +1009,16 @@ def trim_itw_against_balconies(strips: list[WallStrip], balcony_labels: list[dic
             lx, ly = label["center"]
             if x0 - 40 <= lx <= x1 + 40 and min(abs(ly - y0), abs(ly - y1)) <= 55:
                 near_balconies.append(label)
+
+        if strip.render_line:
+            reference_right = max(strip.render_line[0], strip.render_line[2])
+            right_balcony_near_reference = any(
+                reference_right - 20 <= label["center"][0] <= x1 + 40
+                and min(abs(label["center"][1] - y0), abs(label["center"][1] - y1)) <= 55
+                for label in balcony_labels
+            )
+            if right_balcony_near_reference:
+                right_cut = min(right_cut, reference_right)
 
         for label in near_balconies:
             lx = label["center"][0]
@@ -555,17 +1085,20 @@ def extend_right_balcony_itw_to_boundary(strips: list[WallStrip], page: pymupdf.
         if not nearby_balconies:
             continue
         balcony_x = min(label["center"][0] for label in nearby_balconies)
-        seed_right = max(strip.render_line[0], strip.render_line[2]) if strip.render_line else strip.x1
+        reference_right = max(strip.render_line[0], strip.render_line[2]) if strip.render_line else strip.x1
+        if strip.render_line:
+            strip.x1 = min(strip.x1, reference_right)
+            continue
         boundary_candidates = [
             seg.coord for seg in vertical_segments
-            if seed_right + 1 <= seg.coord <= balcony_x
+            if reference_right + 1 <= seg.coord <= balcony_x
             and seg.start <= y1 + 8
             and seg.end >= y0 - 8
         ]
         if boundary_candidates:
             boundary_x = min(boundary_candidates)
-            if boundary_x - seed_right > 20:
-                strip.x1 = max(strip.x1, boundary_x)
+            if boundary_x - reference_right > 20:
+                strip.x1 = max(reference_right, min(boundary_x, strip.x1))
     return strips
 
 
@@ -732,58 +1265,78 @@ def load_seed_walls(seed_pdf: Path, source_page: pymupdf.Page) -> list[WallStrip
     return seeded
 
 
-def add_missing_l0206_corridor(strips: list[WallStrip], page: pymupdf.Page) -> list[WallStrip]:
-    if any(s.kind == "corridor" and s.orientation == "vertical" and 1133 <= s.x0 <= 1139 and 680 <= s.y0 <= 820 for s in strips):
-        for s in strips:
-            if s.kind == "corridor" and s.orientation == "vertical" and 1133 <= s.x0 <= 1139 and 680 <= s.y0 <= 820:
-                if s.render_line:
-                    aligned_prev = [
-                        other for other in strips
-                        if other is not s
-                        and other.kind == "corridor"
-                        and other.render_line
-                        and abs(other.render_line[0] - s.render_line[0]) <= 2
-                        and other.render_line[3] <= s.render_line[1]
-                    ]
-                    if aligned_prev:
-                        prev = max(aligned_prev, key=lambda other: other.render_line[3])
-                        if s.render_line[1] - prev.render_line[3] <= 45:
-                            s.render_line = (
-                                s.render_line[0],
-                                prev.render_line[3],
-                                s.render_line[2],
-                                s.render_line[3],
-                            )
-        return strips
-    candidates = detect_candidate_strips(page)
-    for strip in candidates:
-        if strip.orientation == "vertical" and 1133 <= strip.x0 <= 1139 and 680 <= strip.y0 <= 820:
-            start_y = strip.y0 + 2.0
-            aligned_prev = [
-                other for other in strips
-                if other.kind == "corridor"
-                and other.render_line
-                and abs(other.render_line[0] - (strip.x1 + 1.8)) <= 2
-                and other.render_line[3] <= start_y
-            ]
-            if aligned_prev:
-                prev = max(aligned_prev, key=lambda other: other.render_line[3])
-                if start_y - prev.render_line[3] <= 45:
-                    start_y = prev.render_line[3]
-            strips.append(
+def infer_missing_corridor_segments(strips: list[WallStrip], page: pymupdf.Page) -> list[WallStrip]:
+    candidate_verticals = [
+        strip for strip in detect_candidate_strips(page)
+        if strip.orientation == "vertical"
+    ]
+    corridor_verticals = [
+        strip for strip in strips
+        if strip.kind == "corridor" and strip.orientation == "vertical" and strip.render_line
+    ]
+    groups: dict[int, list[WallStrip]] = defaultdict(list)
+    for strip in corridor_verticals:
+        groups[round(strip.render_line[0])].append(strip)
+
+    inferred: list[WallStrip] = []
+    for x_key, group in groups.items():
+        group.sort(key=lambda s: s.render_line[1])
+        target_x = float(x_key)
+        for prev, curr in zip(group, group[1:]):
+            gap_start = prev.render_line[3]
+            gap_end = curr.render_line[1]
+            gap_size = gap_end - gap_start
+            if gap_size <= 0:
+                continue
+            if gap_size <= 18:
+                curr.render_line = (
+                    curr.render_line[0],
+                    gap_start,
+                    curr.render_line[2],
+                    curr.render_line[3],
+                )
+                continue
+            best_candidate = None
+            best_score = None
+            for candidate in candidate_verticals:
+                candidate_line_x = candidate.x1 + 1.8
+                if abs(candidate_line_x - target_x) > CORRIDOR_COLUMN_TRACK_TOL:
+                    continue
+                # Accept both small-gap bridge segments and larger missing runs as long as the
+                # candidate sits inside the corridor column between two seeded segments.
+                overlap_start = max(candidate.y0, gap_start)
+                overlap_end = min(candidate.y1, gap_end + 6)
+                usable_span = overlap_end - overlap_start
+                if usable_span < 18:
+                    continue
+                if gap_size > CORRIDOR_COLUMN_GAP_MAX:
+                    if candidate.y0 < gap_start - 6 or candidate.y1 > gap_end + 12:
+                        continue
+                    if candidate.span < 45:
+                        continue
+                score = abs(candidate_line_x - target_x) + abs(candidate.y0 - gap_start) * 0.1 - usable_span * 0.01
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_candidate = candidate
+            if best_candidate is None:
+                continue
+            new_start = gap_start
+            new_end = best_candidate.y1
+            inferred.append(
                 WallStrip(
-                    strip.orientation,
-                    strip.x0,
-                    strip.y0,
-                    strip.x1,
-                    strip.y1,
-                    "l0206_patch",
-                    0.98,
+                    "vertical",
+                    best_candidate.x0,
+                    best_candidate.y0,
+                    best_candidate.x1,
+                    best_candidate.y1,
+                    "inferred_corridor_gap",
+                    0.94,
                     kind="corridor",
-                    render_line=(strip.x1 + 1.8, start_y, strip.x1 + 1.8, strip.y1),
+                    render_line=(target_x, new_start, target_x, new_end),
                 )
             )
-            break
+
+    strips.extend(inferred)
     return strips
 
 
@@ -832,22 +1385,10 @@ def run(input_pdf: Path, output_pdf: Path, output_json: Path) -> dict:
     doc = pymupdf.open(input_pdf)
     all_json: list[dict] = []
     total_counts = defaultdict(int)
-    seed_pdf = input_pdf.with_name("output_annotated.pdf")
 
     for page_index in range(doc.page_count):
         page = doc[page_index]
-        if seed_pdf.exists() and seed_pdf.resolve() != input_pdf.resolve():
-            strips = load_seed_walls(seed_pdf, page)
-            strips = add_missing_l0206_corridor(strips, page)
-            strips = align_corridor_columns(strips)
-            strips = connect_corridor_vertical_runs(strips)
-            _, _, balcony_labels = get_text_tokens(page)
-            strips = trim_itw_against_balconies(strips, balcony_labels)
-            strips = trim_right_balcony_itw_to_seed(strips, balcony_labels)
-            strips = extend_right_balcony_itw_to_boundary(strips, page, balcony_labels)
-            strips = dedupe_strips(strips)
-        else:
-            strips = detect_walls(page)
+        strips = detect_walls(page)
         for idx, strip in enumerate(strips, start=1):
             draw_wall_fill(page, strip)
             all_json.append(strip.to_json(page_index + 1, f"p{page_index + 1}-w{idx:03d}"))
